@@ -1,47 +1,52 @@
 using System.Collections;
-using System.Collections.Generic;
-using Unity.Mathematics;
 using UnityEngine;
 
 public class PlayerMovement : MonoBehaviour
 {
+    [Header("Dependencies")]
     [SerializeField] private InputManager input;
     [SerializeField] private PlayerAudioManager playerAudio;
-
-    [SerializeField] private float walkSpeed;
-    [SerializeField] private float sprintSpeed;
-    [SerializeField] private float crouchSpeed;
-    [SerializeField] private float walkSprintTransition;
-    [SerializeField] private float rotationSmoothTime;
-
-    [SerializeField] private float jumpForce;
-    [SerializeField] private Transform groundDetector;
-    [SerializeField] private float detectorRadius;
-    [SerializeField] private LayerMask groundLayer;
-    [SerializeField] private Vector3 upperStepOffset;
-    [SerializeField] private float stepCheckerDistance;
-    [SerializeField] private float stepForce;
-
-    [SerializeField] private Transform climbDetector;
-    [SerializeField] private float climbCheckDistance;
-    [SerializeField] private LayerMask climbableLayer;
-    [SerializeField] private Vector3 climbOffset;
-    [SerializeField] private float climbSpeed;
-
     [SerializeField] private CameraManager cameraManager;
     [SerializeField] private Transform cameraTransform;
 
-    [SerializeField] private float glideSpeed;
-    [SerializeField] private float airDrag;
+    [Header("Movement Settings")]
+    [SerializeField] private float walkSpeed = 5f;
+    [SerializeField] private float sprintSpeed = 8f;
+    [SerializeField] private float crouchSpeed = 3f;
+    [SerializeField] private float movementSmoothTime = 0.1f;
+    [SerializeField] private float rotationSmoothTime = 0.1f;
+
+    [Header("Jump & Gravity")]
+    [SerializeField] private float jumpForce = 5f;
+    [SerializeField] private float gravityMultiplier = 1f;
+    [SerializeField] private Transform groundDetector;
+    [SerializeField] private float detectorRadius = 0.2f;
+    [SerializeField] private LayerMask groundLayer;
+
+    [Header("Step Handling")]
+    [SerializeField] private Vector3 upperStepOffset = new Vector3(0, 0.3f, 0);
+    [SerializeField] private float stepCheckerDistance = 0.5f;
+    [SerializeField] private float stepSmooth = 0.1f;
+
+    [Header("Climbing")]
+    [SerializeField] private Transform climbDetector;
+    [SerializeField] private float climbCheckDistance = 0.5f;
+    [SerializeField] private LayerMask climbableLayer;
+    [SerializeField] private Vector3 climbOffset;
+    [SerializeField] private float climbSpeed = 3f;
+
+    [Header("Gliding")]
+    [SerializeField] private float glideSpeed = 10f;
+    [SerializeField] private float glideDropSpeed = 1f;
     [SerializeField] private Vector3 glideRotationSpeed;
     [SerializeField] private float minGlideRotationX;
     [SerializeField] private float maxGlideRotationX;
 
-    [SerializeField] private float resetComboInterval;
+    [Header("Combat & Checkpoint")]
+    [SerializeField] private float resetComboInterval = 1f;
     [SerializeField] private Transform hidDetector;
-    [SerializeField] private float hitDetectorradius;
+    [SerializeField] private float hitDetectorradius = 1f;
     [SerializeField] private LayerMask hitLayer;
-
     [SerializeField] private Transform resetCheckpointPosition;
 
     private Rigidbody rb;
@@ -49,45 +54,42 @@ public class PlayerMovement : MonoBehaviour
     private Animator animator;
     private CapsuleCollider capsuleCollider;
     private Coroutine resetCombo;
-    private Vector3 rotationDegree = Vector3.zero;
+
+    private Vector3 currentVelocity;
     private float rotationSmoothVelocity;
-    private float speed;
+    private Vector3 glideRotation = Vector3.zero;
+    
+    private Vector2 currentInput;
+    private float currentSpeed;
+    private bool canJump;
     private bool isGrounded;
     private bool isPunching;
     private int combo;
 
-    public void ResetPositionToCheckPoint()
-    {
-        if (resetCheckpointPosition != null)
-        {
-            transform.position = resetCheckpointPosition.position;
-            transform.rotation = resetCheckpointPosition.rotation;
-        }
-    }
+    private float originalHeight;
+    private Vector3 originalCenter;
 
     private void Awake()
     {
         rb = GetComponent<Rigidbody>();
         animator = GetComponent<Animator>();
         capsuleCollider = GetComponent<CapsuleCollider>();
-        speed = walkSpeed;
+
+        originalHeight = capsuleCollider.height;
+        originalCenter = capsuleCollider.center;
+
         playerStance = PlayerStance.Stand;
         HideAndLockCursor();
-    }
 
-    private void Update()
-    {
-        CheckIsGrounded();
-        CheckStep();
-        Glide();
+        canJump = true;
     }
 
     private void OnEnable()
     {
-        input.OnMoveInput += Move;
+        input.OnMoveInput += UpdateInput;
         input.OnSprintInput += Sprint;
         input.OnJumpInput += Jump;
-        input.OnClimbInput += StartClimb;
+        input.OnClimbInput += TryStartClimb;
         input.OnCancelClimb += CancelClimb;
         input.OnCrouchInput += Crouch;
         input.OnGlideInput += StartGlide;
@@ -98,10 +100,10 @@ public class PlayerMovement : MonoBehaviour
 
     private void OnDestroy()
     {
-        input.OnMoveInput -= Move;
+        input.OnMoveInput -= UpdateInput;
         input.OnSprintInput -= Sprint;
         input.OnJumpInput -= Jump;
-        input.OnClimbInput -= StartClimb;
+        input.OnClimbInput -= TryStartClimb;
         input.OnCancelClimb -= CancelClimb;
         input.OnCrouchInput -= Crouch;
         input.OnGlideInput -= StartGlide;
@@ -110,167 +112,195 @@ public class PlayerMovement : MonoBehaviour
         cameraManager.OnChangePrespective -= ChangePrespective;
     }
 
+    private void Update()
+    {
+        CheckIsGrounded();
+        HandleAnimation();
+        
+        CalculateTargetSpeed();
+    }
+
+    private void FixedUpdate()
+    {
+        switch (playerStance)
+        {
+            case PlayerStance.Stand:
+            case PlayerStance.Crouch:
+                HandleGroundMovement();
+                HandleStep();
+                ApplyExtraGravity();
+                break;
+            case PlayerStance.Climb:
+                HandleClimbMovement();
+                break;
+            case PlayerStance.Glide:
+                HandleGlideMovement();
+                break;
+        }
+    }
+
     private void HideAndLockCursor()
     {
         Cursor.lockState = CursorLockMode.Locked;
         Cursor.visible = false;
     }
 
-    private void Move(Vector2 axisDirection)
+    private void UpdateInput(Vector2 axisDirection)
     {
-        Vector3 movementDirection = Vector3.zero;
-        bool isPlayerstanding = playerStance == PlayerStance.Stand;
-        bool isPlayerClimbing = playerStance == PlayerStance.Climb;
-        bool isPlayerCrouch = playerStance == PlayerStance.Crouch;
-        bool isPlayerGliding = playerStance == PlayerStance.Glide;
+        currentInput = axisDirection;
+    }
 
-        if (!isPunching && (isPlayerstanding || isPlayerCrouch))
+    private void CalculateTargetSpeed()
+    {
+        if(playerStance == PlayerStance.Crouch) currentSpeed = crouchSpeed;
+        else if(playerStance == PlayerStance.Climb) currentSpeed = climbSpeed;
+        else if(playerStance == PlayerStance.Glide) currentSpeed = glideSpeed;
+        else if(currentSpeed > walkSpeed && currentInput.magnitude < 0.1f) currentSpeed = walkSpeed; 
+    }
+
+    private void HandleGroundMovement()
+    {
+        if (isPunching) return;
+
+        Vector3 targetMoveDir = Vector3.zero;
+
+        if (currentInput.magnitude >= 0.1f)
         {
-            switch (cameraManager.cameraState)
+            float targetAngle = 0f;
+
+            if (cameraManager.cameraState == CameraState.ThirdPerson)
             {
-                case CameraState.ThirdPerson:
-                    if (axisDirection.magnitude >= 0.1f)
-                    {
-                        float rotationAngle = Mathf.Atan2(axisDirection.x, axisDirection.y) * Mathf.Rad2Deg + cameraTransform.eulerAngles.y;
-                        float smoothAngle = Mathf.SmoothDampAngle(transform.eulerAngles.y, rotationAngle, ref rotationSmoothVelocity, rotationSmoothTime);
-                        transform.rotation = Quaternion.Euler(0f, smoothAngle, 0f);
-                        movementDirection = Quaternion.Euler(0f, rotationAngle, 0f) * Vector3.forward;
-                        rb.AddForce(movementDirection.normalized * speed * Time.deltaTime);
-                    }
-                    break;
-
-                case CameraState.FirstPerson:
-                    transform.rotation = Quaternion.Euler(0f, cameraTransform.eulerAngles.y, 0f);
-                    Vector3 verticalDirection = axisDirection.y * transform.forward;
-                    Vector3 horizontalDirection = axisDirection.x * transform.right;
-                    movementDirection = verticalDirection + horizontalDirection;
-                    rb.AddForce(movementDirection.normalized * speed * Time.deltaTime);
-                    break;
-
-                default:
-                    break;
+                float rotationAngle = Mathf.Atan2(currentInput.x, currentInput.y) * Mathf.Rad2Deg + cameraTransform.eulerAngles.y;
+                float smoothAngle = Mathf.SmoothDampAngle(transform.eulerAngles.y, rotationAngle, ref rotationSmoothVelocity, rotationSmoothTime);
+                transform.rotation = Quaternion.Euler(0f, smoothAngle, 0f);
+                targetAngle = rotationAngle;
+                targetMoveDir = Quaternion.Euler(0f, targetAngle, 0f) * Vector3.forward;
             }
-
-            Vector3 velocity = new Vector3(rb.velocity.x, 0f, rb.velocity.z);
-            animator.SetFloat("Velocity", velocity.magnitude * axisDirection.magnitude);
-            animator.SetFloat("VelocityX", velocity.magnitude * axisDirection.x);
-            animator.SetFloat("VelocityZ", velocity.magnitude * axisDirection.y);
+            else 
+            {
+                transform.rotation = Quaternion.Euler(0f, cameraTransform.eulerAngles.y, 0f);
+                Vector3 verticalDirection = currentInput.y * transform.forward;
+                Vector3 horizontalDirection = currentInput.x * transform.right;
+                targetMoveDir = (verticalDirection + horizontalDirection).normalized;
+            }
         }
-        else if (isPlayerClimbing)
+
+        Vector3 targetVelocity = targetMoveDir * currentSpeed;
+        
+        Vector3 velocityChange = new Vector3(targetVelocity.x, rb.velocity.y, targetVelocity.z);
+        
+        rb.velocity = Vector3.SmoothDamp(rb.velocity, velocityChange, ref currentVelocity, movementSmoothTime);
+    }
+
+    private void HandleClimbMovement()
+    {
+        if (Physics.Raycast(climbDetector.position, transform.forward, out RaycastHit hit, climbCheckDistance + 0.2f, climbableLayer))
         {
-            Vector3 horizontal = Vector3.zero;
-            Vector3 verttical = Vector3.zero;
+            Vector3 climbDir = Vector3.zero;
 
-            Vector3 checkRightPosition = transform.position + (transform.up * 1) + (transform.right * 0.75f);
-            Vector3 checkLeftPosition = transform.position + (transform.up * 1) + (-transform.right * 0.75f);
-            Vector3 checkUpPosition = transform.position + (transform.up * 2.5f);
-            Vector3 checkDownPosition = transform.position + (-transform.up * 0.25f);
+            Vector3 horizontal = currentInput.x * transform.right;
+            Vector3 vertical = currentInput.y * transform.up;
+            climbDir = (horizontal + vertical).normalized;
 
-            bool isAbleClimbRight = Physics.Raycast(checkRightPosition, transform.forward, climbCheckDistance, climbableLayer);
-            bool isAbleClimbLeft = Physics.Raycast(checkLeftPosition, transform.forward, climbCheckDistance, climbableLayer);
-            bool isAbleClimbUp = Physics.Raycast(checkUpPosition, transform.forward, climbCheckDistance, climbableLayer);
-            bool isAbleClimbDown = Physics.Raycast(checkDownPosition, transform.forward, climbCheckDistance, climbableLayer);
+            rb.velocity = climbDir * climbSpeed;
+            Quaternion targetRotation = Quaternion.LookRotation(-hit.normal);
+            
+            transform.rotation = Quaternion.Slerp(transform.rotation, targetRotation, Time.fixedDeltaTime * 10f);
 
-            if ((isAbleClimbLeft && (axisDirection.x < 0)) || (isAbleClimbRight && (axisDirection.x > 0)))
-            {
-                horizontal = axisDirection.x * transform.right;
-            }
-            if ((isAbleClimbDown && (axisDirection.y < 0)) || (isAbleClimbUp && (axisDirection.y > 0)))
-            {
-                verttical = axisDirection.y * transform.up;
-            }
-
-            movementDirection = horizontal + verttical;
-            rb.AddForce(movementDirection * speed * Time.deltaTime);
-
-            Vector3 velocity = new Vector3(rb.velocity.x, rb.velocity.y, 0f);
-            animator.SetFloat("ClimbVelocityX", velocity.magnitude * axisDirection.x);
-            animator.SetFloat("ClimbVelocityY", velocity.magnitude * axisDirection.y);
+            animator.SetFloat("ClimbVelocityX", currentInput.x);
+            animator.SetFloat("ClimbVelocityY", currentInput.y);
         }
-        else if (isPlayerGliding)
+        else
         {
-            rotationDegree.x += glideRotationSpeed.x * axisDirection.y * Time.deltaTime;
-            rotationDegree.x = Mathf.Clamp(rotationDegree.x, minGlideRotationX, maxGlideRotationX);
-            rotationDegree.z += glideRotationSpeed.z * axisDirection.x * Time.deltaTime;
-            rotationDegree.y += glideRotationSpeed.y * axisDirection.x * Time.deltaTime;
-            transform.rotation = Quaternion.Euler(rotationDegree);
+            CancelClimb();
         }
+    }
+
+    private void HandleGlideMovement()
+    {
+        glideRotation.x += glideRotationSpeed.x * currentInput.y * Time.fixedDeltaTime;
+        glideRotation.x = Mathf.Clamp(glideRotation.x, minGlideRotationX, maxGlideRotationX);
+        glideRotation.y += glideRotationSpeed.y * currentInput.x * Time.fixedDeltaTime;
+        
+        transform.rotation = Quaternion.Euler(glideRotation);
+
+        Vector3 forwardForce = transform.forward * glideSpeed;
+        Vector3 downForce = Vector3.down * glideDropSpeed;
+        
+        rb.velocity = forwardForce + downForce;
     }
 
     private void Sprint(bool isSprint)
     {
-        if (isSprint)
+        if (playerStance == PlayerStance.Stand && !isCrouchingOrClimbing())
         {
-            if (speed < sprintSpeed)
-            {
-                speed += walkSprintTransition * Time.deltaTime;
-            }
-        }
-        else
-        {
-            if (speed > walkSpeed)
-            {
-                speed -= walkSprintTransition * Time.deltaTime;
-            }
+            currentSpeed = isSprint ? sprintSpeed : walkSpeed;
         }
     }
 
     private void Jump()
     {
-        if (isGrounded && !isPunching)
+        if (!canJump)
         {
-            Vector3 jumpDirection = Vector3.up;
-            rb.AddForce(jumpDirection * jumpForce);
+            return;
+        }
+        else if (isGrounded && !isPunching && playerStance == PlayerStance.Stand)
+        {   
+            canJump = false;
+            rb.velocity = new Vector3(rb.velocity.x, 0f, rb.velocity.z);
+            rb.AddForce(Vector3.up * jumpForce, ForceMode.Impulse);
+            
+            animator.ResetTrigger("Jump");
+            animator.SetBool("IsGrounded", false);
+
             animator.SetTrigger("Jump");
         }
     }
 
-    private void CheckIsGrounded()
+    public void OnLanding()
     {
-        isGrounded = Physics.CheckSphere(groundDetector.position, detectorRadius, groundLayer);
-        animator.SetBool("IsGrounded", isGrounded);
-
-        if (isGrounded)
-        {
-            CancelGlide();
-        }
+        canJump = true;
     }
 
-    private void CheckStep()
+    private void HandleStep()
     {
+        if (!isGrounded || rb.velocity.y > 0.1f) return;
+
         bool isHitLowerStep = Physics.Raycast(groundDetector.position, transform.forward, stepCheckerDistance);
         bool isHitUpperStep = Physics.Raycast(groundDetector.position + upperStepOffset, transform.forward, stepCheckerDistance);
 
         if (isHitLowerStep && !isHitUpperStep)
         {
-            rb.AddForce(0f, stepForce * Time.deltaTime, 0f);
+            rb.position += new Vector3(0, stepSmooth, 0);
         }
     }
 
-    private void StartClimb()
+    private void TryStartClimb()
     {
-        bool isInFrontOfClimbingWall = Physics.Raycast(climbDetector.position, transform.forward, out RaycastHit hit, climbCheckDistance, climbableLayer);
-        bool isNotClimbing = playerStance != PlayerStance.Climb;
-
-        if (isInFrontOfClimbingWall && isNotClimbing && isGrounded)
+        if (Physics.Raycast(climbDetector.position, transform.forward, out RaycastHit hit, climbCheckDistance, climbableLayer))
         {
-            animator.SetBool("IsClimbing", true);
-            capsuleCollider.center = Vector3.up * 1.3f;
-
-            Vector3 climbablePoint = hit.collider.bounds.ClosestPoint(transform.position);
-            Vector3 direction = (climbablePoint - transform.position).normalized;
-            direction.y = 0;
-            transform.rotation = Quaternion.LookRotation(direction);
-
-            Vector3 offset = (transform.forward * climbOffset.z) + (Vector3.up * climbOffset.y);
-            transform.position = hit.point - offset;
-            playerStance = PlayerStance.Climb;
-            rb.useGravity = false;
-            speed = climbSpeed;
-
-            cameraManager.SetFPPClampedCamera(true, transform.rotation.eulerAngles);
-            cameraManager.SetTPPFieldOfView(70f);
+            if (playerStance != PlayerStance.Climb)
+            {
+                StartClimbLogic(hit);
+            }
         }
+    }
+
+    private void StartClimbLogic(RaycastHit hit)
+    {
+        animator.SetBool("IsClimbing", true);
+        capsuleCollider.center = Vector3.up * 1.3f;
+
+        Vector3 climbablePoint = hit.collider.bounds.ClosestPoint(transform.position);
+        transform.position = hit.point - (transform.forward * 0.2f);
+        transform.rotation = Quaternion.LookRotation(-hit.normal);
+
+        playerStance = PlayerStance.Climb;
+        rb.useGravity = false;
+        currentSpeed = climbSpeed;
+
+        cameraManager.SetFPPClampedCamera(true, transform.rotation.eulerAngles);
+        cameraManager.SetTPPFieldOfView(70f);
     }
 
     private void CancelClimb()
@@ -278,68 +308,56 @@ public class PlayerMovement : MonoBehaviour
         if (playerStance == PlayerStance.Climb)
         {
             animator.SetBool("IsClimbing", false);
-            capsuleCollider.center = Vector3.up * 0.9f;
+            capsuleCollider.center = originalCenter;
 
             playerStance = PlayerStance.Stand;
             rb.useGravity = true;
-            transform.position -= transform.forward * 0.5f;
-            speed = walkSpeed;
+            
+            rb.AddForce(-transform.forward * 2f, ForceMode.Impulse);
+            currentSpeed = walkSpeed;
 
             cameraManager.SetFPPClampedCamera(false, transform.rotation.eulerAngles);
             cameraManager.SetTPPFieldOfView(40f);
         }
     }
 
-    private void ChangePrespective()
-    {
-        animator.SetTrigger("ChangePerspective");
-    }
-
     private void Crouch()
     {
-        Vector3 checkerUpPosition = transform.position + (transform.up * 1.4f);
-        bool isCantStand = Physics.Raycast(checkerUpPosition, transform.up, 0.25f, groundLayer);
+        if (playerStance == PlayerStance.Crouch)
+        {
+            Vector3 checkerUpPosition = transform.position + (transform.up * originalHeight);
+            bool isHeadBlocked = Physics.Raycast(transform.position, Vector3.up, originalHeight, groundLayer);
 
-        if (playerStance == PlayerStance.Stand)
+            if (!isHeadBlocked)
+            {
+                playerStance = PlayerStance.Stand;
+                animator.SetBool("IsCrouch", false);
+                currentSpeed = walkSpeed;
+                capsuleCollider.height = originalHeight;
+                capsuleCollider.center = originalCenter;
+            }
+        }
+        else if (playerStance == PlayerStance.Stand && isGrounded)
         {
             playerStance = PlayerStance.Crouch;
             animator.SetBool("IsCrouch", true);
-            speed = crouchSpeed;
-            capsuleCollider.height = 1.3f;
-            capsuleCollider.center = Vector3.up * 0.66f;
-        }
-        else if ((playerStance == PlayerStance.Crouch) && !isCantStand)
-        {
-            capsuleCollider.height = 1.8f;
-            playerStance = PlayerStance.Stand;
-            animator.SetBool("IsCrouch", false);
-            speed = walkSpeed;
-            capsuleCollider.height = 1.8f;
-            capsuleCollider.center = Vector3.up * 0.9f;
-        }
-    }
-
-    private void Glide()
-    {
-        if (playerStance == PlayerStance.Glide)
-        {
-            Vector3 playerRotation = transform.rotation.eulerAngles;
-            float lift = playerRotation.x;
-            Vector3 upForce = transform.up * (lift + airDrag);
-            Vector3 forwardForce = transform.forward * glideSpeed;
-            Vector3 totalForce = upForce + forwardForce;
-            rb.AddForce(totalForce * Time.deltaTime);
+            currentSpeed = crouchSpeed;
+            capsuleCollider.height = originalHeight * 0.6f;
+            capsuleCollider.center = originalCenter * 0.6f;
         }
     }
 
     private void StartGlide()
     {
-        if (playerStance != PlayerStance.Glide && !isGrounded)
+        if (playerStance != PlayerStance.Glide && !isGrounded && playerStance != PlayerStance.Climb)
         {
-            rotationDegree = transform.rotation.eulerAngles;
+            glideRotation = transform.rotation.eulerAngles;
             playerStance = PlayerStance.Glide;
             animator.SetBool("IsGliding", true);
             playerAudio.PlayGlideSfx();
+            
+            rb.useGravity = false;
+            rb.velocity = Vector3.zero;
 
             cameraManager.SetFPPClampedCamera(true, transform.rotation.eulerAngles);
         }
@@ -352,8 +370,43 @@ public class PlayerMovement : MonoBehaviour
             playerStance = PlayerStance.Stand;
             animator.SetBool("IsGliding", false);
             playerAudio.StopGlideSfx();
+            
+            rb.useGravity = true;
 
             cameraManager.SetFPPClampedCamera(false, transform.rotation.eulerAngles);
+        }
+    }
+
+    private void ApplyExtraGravity()
+    {
+        if (!isGrounded && playerStance == PlayerStance.Stand)
+        {
+            rb.AddForce(Physics.gravity * (gravityMultiplier - 1) * rb.mass);
+        }
+    }
+
+    private void CheckIsGrounded()
+    {
+        isGrounded = Physics.CheckSphere(groundDetector.position, detectorRadius, groundLayer);
+        animator.SetBool("IsGrounded", isGrounded);
+
+        if (isGrounded && playerStance == PlayerStance.Glide)
+        {
+            CancelGlide();
+        }
+    }
+
+    private void HandleAnimation()
+    {
+        if(playerStance == PlayerStance.Stand || playerStance == PlayerStance.Crouch)
+        {
+            Vector3 flatVel = new Vector3(rb.velocity.x, 0, rb.velocity.z);
+            float animSpeed = flatVel.magnitude; 
+            animator.SetFloat("Velocity", animSpeed);
+            
+            Vector3 localVel = transform.InverseTransformDirection(rb.velocity);
+            animator.SetFloat("VelocityX", localVel.x);
+            animator.SetFloat("VelocityZ", localVel.z);
         }
     }
 
@@ -362,45 +415,54 @@ public class PlayerMovement : MonoBehaviour
         if (!isPunching && playerStance == PlayerStance.Stand && isGrounded)
         {
             isPunching = true;
-            if (combo < 3)
-            {
-                combo++;
-            }
-            else
-            {
-                combo = 1;
-            }
-
+            combo = (combo % 3) + 1;
             animator.SetInteger("Combo", combo);
             animator.SetTrigger("Punch");
+            
+            rb.velocity = Vector3.zero; 
         }
     }
 
-    private void EndPunch()
+    public void EndPunch()
     {
         isPunching = false;
-        if (resetCombo != null)
-        {
-            StopCoroutine(resetCombo);
-        }
-        resetCombo = StartCoroutine(ResetCombo());
+        if (resetCombo != null) StopCoroutine(resetCombo);
+        resetCombo = StartCoroutine(ResetComboRoutine());
     }
 
-    private IEnumerator ResetCombo()
+    private IEnumerator ResetComboRoutine()
     {
         yield return new WaitForSeconds(resetComboInterval);
         combo = 0;
+        animator.SetInteger("Combo", 0);
     }
-
-    private void Hit()
+    
+    public void CheckHit()
     {
         Collider[] hitObjects = Physics.OverlapSphere(hidDetector.position, hitDetectorradius, hitLayer);
-        foreach (Collider destroyableObjects in hitObjects)
+        foreach (Collider obj in hitObjects)
         {
-            if (destroyableObjects.gameObject != null)
-            {
-                Destroy(destroyableObjects.gameObject);
-            }
+            if (obj != null) Destroy(obj.gameObject);
+        }
+    }
+
+    private void ChangePrespective()
+    {
+        animator.SetTrigger("ChangePerspective");
+    }
+    
+    private bool isCrouchingOrClimbing()
+    {
+        return playerStance == PlayerStance.Crouch || playerStance == PlayerStance.Climb;
+    }
+
+    public void ResetPositionToCheckPoint()
+    {
+        if (resetCheckpointPosition != null)
+        {
+            rb.velocity = Vector3.zero;
+            transform.position = resetCheckpointPosition.position;
+            transform.rotation = resetCheckpointPosition.rotation;
         }
     }
 }
